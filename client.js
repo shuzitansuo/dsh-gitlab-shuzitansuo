@@ -9,11 +9,12 @@ window.__ModuleLoader__.load({
     const h = React.createElement;
     const { useState, useEffect, useRef } = React;
 
-    const VERSION = 'v0.4.5';
+    const VERSION = 'v0.4.6';
     const HEADERS = { 'x-gitlab-client': '1' };
     const JSON_HEADERS = { 'x-gitlab-client': '1', 'content-type': 'application/json' };
     const LAYOUT_KEY = 'dsh-gitlab-layout-v1';
     const VIEW_KEY = 'dsh-gitlab-view-v1';
+    const UPDATE_DISMISS_KEY = 'dsh-gitlab-update-dismissed';
 
     const isMac = (() => {
       try {
@@ -624,6 +625,7 @@ a.gl-commit-sha:hover{background:var(--td-brand-color-light);color:var(--td-bran
 .gl-modal-head{display:flex;align-items:center;justify-content:space-between;gap:8px;padding:8px 8px 8px 16px;border-bottom:1px solid var(--td-component-stroke)}
 .gl-modal-title{font:var(--td-font-title-small);color:var(--td-text-color-primary)}
 .gl-modal-body{padding:16px;overflow:auto}
+.gl-update-modal{display:flex;flex-direction:column;gap:10px}
 `;
 
     const NOTES_KEY = 'dsh-gitlab-notes-v1';
@@ -847,6 +849,7 @@ a.gl-commit-sha:hover{background:var(--td-brand-color-light);color:var(--td-bran
       // attempt reports itself in either place.
       const [connect, setConnect] = useState({ busy: false, error: '' });
       const [updateCheck, setUpdateCheck] = useState({ status: 'idle', text: '', detail: '' });
+      const [updatePrompt, setUpdatePrompt] = useState(null);
       const [notify, setNotify] = useState({
         enabled: notifyStore.enabled,
         unread: notifyStore.unread,
@@ -1496,6 +1499,14 @@ a.gl-commit-sha:hover{background:var(--td-brand-color-light);color:var(--td-bran
         try {
           const data = await api('/gitlab/api/update');
           if (data.updateAvailable && data.upstream) {
+            setUpdatePrompt({
+              latest: data.upstream.version,
+              current: data.version,
+              url: data.upstream.url || '',
+              applying: false,
+              error: '',
+              done: '',
+            });
             setUpdateCheck({
               status: 'stale',
               text: '新版本 ' + data.upstream.version,
@@ -1534,6 +1545,84 @@ a.gl-commit-sha:hover{background:var(--td-brand-color-light);color:var(--td-bran
           });
         } catch (error) {
           setUpdateCheck({ status: 'error', text: '检查失败', detail: error?.message || String(error) });
+        }
+      }
+
+      // Auto-check once per page load; "稍后" remembers that version so the
+      // prompt stays quiet until a newer one appears.
+      useEffect(() => {
+        let alive = true;
+        (async () => {
+          try {
+            const data = await api('/gitlab/api/update');
+            if (!alive || !data.updateAvailable || !data.upstream) return;
+            let dismissed = '';
+            try {
+              dismissed = localStorage.getItem(UPDATE_DISMISS_KEY) || '';
+            } catch (error) {
+              /* storage may be unavailable */
+            }
+            if (dismissed === String(data.upstream.version)) return;
+            setUpdatePrompt({
+              latest: data.upstream.version,
+              current: data.version,
+              url: data.upstream.url || '',
+              applying: false,
+              error: '',
+              done: '',
+            });
+          } catch (error) {
+            /* silent: a failed auto-check must not interrupt the workbench */
+          }
+        })();
+        return () => {
+          alive = false;
+        };
+      }, []);
+
+      function dismissUpdatePrompt() {
+        if (updatePrompt && updatePrompt.latest) {
+          try {
+            localStorage.setItem(UPDATE_DISMISS_KEY, String(updatePrompt.latest));
+          } catch (error) {
+            /* storage may be unavailable */
+          }
+        }
+        setUpdatePrompt(null);
+      }
+
+      async function applyUpdate() {
+        if (!updatePrompt || updatePrompt.applying) return;
+        const prompt = updatePrompt;
+        setUpdatePrompt(Object.assign({}, prompt, { applying: true, error: '', done: '' }));
+        try {
+          const data = await api('/gitlab/api/update/apply', {
+            method: 'POST',
+            headers: JSON_HEADERS,
+            body: '{}',
+          });
+          if (data.upToDate) {
+            setUpdatePrompt(Object.assign({}, prompt, {
+              applying: false,
+              done: '当前已是最新版本 v' + data.version,
+            }));
+            return;
+          }
+          setUpdatePrompt(Object.assign({}, prompt, {
+            applying: false,
+            done: '已更新到 v' + data.version,
+            latest: data.version || prompt.latest,
+          }));
+          setUpdateCheck({
+            status: 'stale',
+            text: '有更新',
+            detail: '插件代码已更新，重启 DSH 后生效。',
+          });
+        } catch (error) {
+          setUpdatePrompt(Object.assign({}, prompt, {
+            applying: false,
+            error: error?.message || String(error),
+          }));
         }
       }
 
@@ -2509,6 +2598,84 @@ a.gl-commit-sha:hover{background:var(--td-brand-color-light);color:var(--td-bran
                 ),
               ),
             ]
+          : null,
+
+        updatePrompt
+          ? h(
+              Modal,
+              {
+                title: updatePrompt.done
+                  ? '更新完成'
+                  : '发现新版本 v' + String(updatePrompt.latest || '').replace(/^v/i, ''),
+                onClose: updatePrompt.applying ? () => {} : dismissUpdatePrompt,
+              },
+              h(
+                'div',
+                { className: 'gl-update-modal' },
+                updatePrompt.done
+                  ? h('p', { className: 'gl-help' }, updatePrompt.done + '，请重启 DeepSeek Harness 生效。')
+                  : h(
+                      'p',
+                      { className: 'gl-help' },
+                      '当前 v' + String(updatePrompt.current || '').replace(/^v/i, '') +
+                        ' → 最新 v' + String(updatePrompt.latest || '').replace(/^v/i, '') +
+                        '。更新会下载 GitHub 上的新版本覆盖插件文件，重启 DSH 后生效。',
+                    ),
+                updatePrompt.url && !updatePrompt.done
+                  ? h(
+                      'p',
+                      { className: 'gl-help' },
+                      h(
+                        'a',
+                        { className: 'gl-link', href: updatePrompt.url, target: '_blank', rel: 'noreferrer' },
+                        '查看更新说明',
+                      ),
+                    )
+                  : null,
+                updatePrompt.error
+                  ? h(
+                      'div',
+                      { className: 'gl-error-banner', role: 'alert' },
+                      h(GlyphIcon, { name: 'alert', size: 14 }),
+                      h('span', null, updatePrompt.error),
+                    )
+                  : null,
+                h(
+                  'div',
+                  { className: 'gl-form-foot' },
+                  updatePrompt.done
+                    ? h(
+                        'button',
+                        { className: 'gl-btn gl-btn-primary', type: 'button', onClick: dismissUpdatePrompt },
+                        '知道了',
+                      )
+                    : [
+                        h(
+                          'button',
+                          {
+                            key: 'apply',
+                            className: 'gl-btn gl-btn-primary',
+                            type: 'button',
+                            disabled: updatePrompt.applying,
+                            onClick: applyUpdate,
+                          },
+                          updatePrompt.applying ? '正在更新…' : '立即更新',
+                        ),
+                        h(
+                          'button',
+                          {
+                            key: 'later',
+                            className: 'gl-btn',
+                            type: 'button',
+                            disabled: updatePrompt.applying,
+                            onClick: dismissUpdatePrompt,
+                          },
+                          '稍后',
+                        ),
+                      ],
+                ),
+              ),
+            )
           : null,
 
         dialog

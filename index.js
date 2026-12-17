@@ -13,6 +13,7 @@ import { fileURLToPath } from 'node:url';
 import { GitLabClient, GitLabError } from './lib/gitlab-api.js';
 import { createSettingsStore } from './lib/settings.js';
 import { createActivityWatcher } from './lib/activity.js';
+import { applyUpdateBuffer } from './lib/updater.js';
 
 export const name = 'dsh-gitlab';
 
@@ -85,6 +86,7 @@ export function apply(ctx, config = {}) {
   let notesCache = null;
   // Last identity the Host verified, shown by the panel as "connected as".
   let lastUser = null;
+  let updateBusy = false;
 
   const service = (id) => {
     try {
@@ -477,10 +479,14 @@ export function apply(ctx, config = {}) {
       }
 
       const localVersion = bootSnapshot.version;
-      const updateAvailable = Boolean(upstream) && compareVersions(upstream.version, localVersion) > 0;
+      // Compare against the version on disk, not the one loaded at boot: after
+      // an in-place update (or a manual pull) the files are already newer and
+      // the remaining step is a restart, not another update.
+      const updateAvailable = Boolean(upstream) && compareVersions(upstream.version, latest.version) > 0;
       return json(res, 200, {
         ok: true,
         version: localVersion,
+        diskVersion: latest.version,
         latestVersion: upstream ? upstream.version : localVersion,
         upstream,
         upstreamError,
@@ -489,6 +495,49 @@ export function apply(ctx, config = {}) {
         needsRestart,
         upToDate: changed.length === 0 && !updateAvailable,
       });
+    }
+
+    if (method === 'POST' && route === 'update/apply') {
+      if (config.updateCheck === false) {
+        return json(res, 400, { ok: false, error: '已关闭更新检查' });
+      }
+      if (updateBusy) {
+        return json(res, 409, { ok: false, error: '正在更新中，请稍候' });
+      }
+      updateBusy = true;
+      try {
+        const upstream = await fetchUpstreamVersion();
+        const disk = readSnapshot();
+        if (compareVersions(upstream.version, disk.version) <= 0) {
+          return json(res, 200, {
+            ok: true,
+            upToDate: true,
+            version: disk.version,
+            latestVersion: upstream.version,
+          });
+        }
+        const apiBase = String(config.updateApiBase || DEFAULT_UPDATE_API).replace(/\/+$/, '');
+        const res2 = await fetch(`${apiBase}/repos/${upstream.repo}/tarball/${encodeURIComponent(upstream.version)}`, {
+          headers: { accept: 'application/vnd.github+json', 'user-agent': 'dsh-gitlab-plugin' },
+          signal: AbortSignal.timeout(30000),
+          redirect: 'follow',
+        });
+        if (!res2.ok) throw new Error('下载更新包失败：GitHub 返回 HTTP ' + res2.status);
+        const buffer = Buffer.from(await res2.arrayBuffer());
+        const applied = await applyUpdateBuffer(buffer, { rootDir: PACKAGE_DIR, currentVersion: disk.version });
+        invalidate('update:');
+        return json(res, 200, {
+          ok: true,
+          updated: true,
+          version: applied.version,
+          files: applied.files,
+          restartRequired: true,
+        });
+      } catch (error) {
+        return json(res, 500, { ok: false, error: error?.message || String(error) });
+      } finally {
+        updateBusy = false;
+      }
     }
 
     if (method === 'GET' && route === 'overview') {
