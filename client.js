@@ -718,6 +718,11 @@ a.gl-commit-sha:hover{background:var(--td-brand-color-light);color:var(--td-bran
             placeholder: props.hasToken ? '已保存，留空则不修改' : 'glpat-xxxxxxxx（只需 read_api）',
             onChange: (event) => setToken(event.target.value),
           }),
+          h(
+            'p',
+            { className: 'gl-help' },
+            '获取方式：登录 GitLab 后点右上角头像 → Preferences（偏好设置）→ Access → Personal access tokens，新建令牌并勾选 read_api 权限（令牌只显示一次，生成后请立即复制）。',
+          ),
         ),
         /^http:\/\//i.test(baseUrl.trim())
           ? h('p', { className: 'gl-warn-note' }, '这是明文 HTTP 连接，令牌会以明文经过网络；实例支持 HTTPS 时请换成 HTTPS 地址。')
